@@ -1,0 +1,30 @@
+3Toeloop     0
+3Loop        1
+2Axel        2
+Camel Spin   3
+Sit Spin     4
+Upright Spin 5
+2Salchow     6
+2Toeloop     7
+3Salchow     8
+3Axel        9
+3Flip       10
+3Lutz       11
+No Basic    12
+2Lutz       13
+4Salchow    14
+4Flip       15
+4Toeloop    16
+4Lutz       17
+4Loop       18
+2Flip       19
+2Loop       20
+1Axel       21
+1Loop       22
+1Salchow    23
+1Toeloop    24
+1Flip       25
+1Lutz       26
+Sequence    27
+
+
