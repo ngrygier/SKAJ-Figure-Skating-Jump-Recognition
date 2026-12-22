@@ -71,20 +71,26 @@ def normalize_label(name):
     return None
 
 
+def read_labels(labels_path):
+    """Czyta wiersze "nazwa_filmu numer_klasy" i zwraca listę (ścieżka filmu, numer klasy)."""
+    raw = []
+    for line in labels_path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise SystemExit(f"Błędny wiersz w {labels_path}: {line!r}")
+        name, label = parts
+        # train.txt podaje nazwy bez rozszerzenia.
+        path = name if Path(name).suffix.lower() in VIDEO_EXTENSIONS else f"{name}.mp4"
+        raw.append((path, label))
+    return raw
+
+
 def find_videos(data_dir, labels_path, mapping):
     """Zwraca posortowaną listę krotek (ścieżka względna, typ skoku, klasa źródłowa)."""
     if labels_path:
-        raw = []
-        for line in labels_path.read_text(encoding="utf-8-sig").splitlines():
-            if not line.strip():
-                continue
-            parts = line.split()
-            if len(parts) != 2:
-                raise SystemExit(f"Błędny wiersz w {labels_path}: {line!r}")
-            name, label = parts
-            # train.txt podaje nazwy bez rozszerzenia.
-            path = name if Path(name).suffix.lower() in VIDEO_EXTENSIONS else f"{name}.mp4"
-            raw.append((path, label))
+        raw = read_labels(labels_path)
     else:
         raw = []
         for path in data_dir.rglob("*"):
