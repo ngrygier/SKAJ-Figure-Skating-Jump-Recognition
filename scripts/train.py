@@ -1,7 +1,7 @@
 """Trening modelu baseline (Baseline3DCNN) i ocena na wybranym zbiorze.
 
 Użycie:
-    python scripts/train.py train [--frames 16 --size 112] [--resume]
+    python scripts/train.py train [--frames 16 --size 112] [--resume] [--time-limit-h 11]
     python scripts/train.py evaluate --split val
     python scripts/train.py evaluate --split test   # raz, na koniec, po wyborze ustawień
 
@@ -219,7 +219,9 @@ def run_train(args):
                    if saved.get(key) != config[key]}
         if changed:
             raise SystemExit(f"Inne ustawienia niż w zapisanym przebiegu (zapisane, obecne): {changed}")
-    elif (run_dir / "config.json").exists() and not args.overwrite:
+    # Sam config.json bez checkpointów zostaje po próbie przerwanej przed końcem
+    # pierwszej epoki; nie ma w nim wyników, więc można zacząć od nowa.
+    elif (last_path.exists() or best_path.exists()) and not args.overwrite:
         raise SystemExit(f"Przebieg {run_dir} już istnieje. Użyj --resume, --overwrite "
                          "albo innego --run-name.")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -262,10 +264,19 @@ def run_train(args):
         best_f1, stale = state["best_f1"], state["stale"]
         print(f"Wznawiam od epoki {start_epoch} (najlepsze val macro-F1: {best_f1:.4f})")
 
+    session_started = time.time()
     for epoch in range(start_epoch, args.epochs + 1):
         if stale >= args.patience:
             print(f"Brak poprawy val macro-F1 przez {args.patience} epok, koniec treningu.")
             break
+        if args.time_limit_h is not None and epoch > start_epoch:
+            # Kończymy przed limitem sesji (Kaggle, Colab), żeby nie przerwać zapisu w połowie epoki.
+            elapsed = time.time() - session_started
+            per_epoch = elapsed / (epoch - start_epoch)
+            if elapsed + per_epoch > args.time_limit_h * 3600:
+                print(f"Następna epoka przekroczyłaby limit {args.time_limit_h} h, przerywam. "
+                      "Dalszy trening: ta sama komenda z --resume.")
+                break
         started = time.time()
         train_loss, train_acc = train_epoch(model, train_loader, criterion, optimizer, scaler,
                                             device, amp)
@@ -377,6 +388,8 @@ def parse_args():
                        help="wyłącz mieszaną precyzję (float16) na GPU")
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--resume", action="store_true", help="kontynuuj z last.pt")
+    train.add_argument("--time-limit-h", type=float,
+                       help="zakończ przed epoką, która przekroczyłaby ten czas (w godzinach)")
     train.set_defaults(run=run_train)
 
     evaluate = commands.add_parser("evaluate", parents=[common], help="oceń best.pt")
@@ -392,6 +405,8 @@ def parse_args():
         args.preprocessed_dir = Path(args.preprocessed_dir)
         if any(value is not None and value < 1 for value in (args.frames, args.size)):
             parser.error("--frames i --size muszą być dodatnie.")
+        if args.time_limit_h is not None and args.time_limit_h <= 0:
+            parser.error("--time-limit-h musi być dodatnie.")
     return args
 
 
