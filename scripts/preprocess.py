@@ -4,9 +4,10 @@ Użycie:
     python scripts/preprocess.py frames --data-dir <folder z filmami> --output-dir <folder>
     python scripts/preprocess.py stats --output-dir <folder>
 
-frames: dla każdego klipu z splits.csv (wynik audit_and_split.py) bierze pierwsze
---window sekund filmu, wybiera z nich --frames klatek rozłożonych równomiernie w
-czasie, zamienia BGR na RGB, skaluje do --size x --size i zapisuje jako uint8
+frames: dla każdego klipu z splits.csv (wynik audit_and_split.py) czyta cały
+film (albo tylko pierwsze --window sekund, jeśli podano), wybiera --frames klatek
+rozłożonych równomiernie w czasie, zamienia BGR na RGB, skaluje do --size x --size
+i zapisuje jako uint8
 (T, H, W, C) w pliku .npy. Zapisane są całe liczby 0-255, a nie znormalizowane
 floaty: plik jest 4 razy mniejszy, a skalowanie do (0, 1) i standaryzację robi
 normalize_clip() przy wczytywaniu. Dzięki temu zmiana średniej i odchylenia
@@ -85,7 +86,10 @@ def sample_indices(available, count):
 
 
 def load_clip(video_path, window_s, num_frames, size, mode):
-    """Zwraca (klatki uint8 (T, H, W, 3) w RGB, fps, liczba klatek w oknie)."""
+    """Zwraca (klatki uint8 (T, H, W, 3) w RGB, fps, liczba przeczytanych klatek).
+
+    window_s=None: cały klip, liczba: tylko klatki z czasem < window_s.
+    """
     capture = cv2.VideoCapture(str(video_path))
     try:
         if not capture.isOpened():
@@ -93,10 +97,11 @@ def load_clip(video_path, window_s, num_frames, size, mode):
         fps = capture.get(cv2.CAP_PROP_FPS)
         if not math.isfinite(fps) or fps <= 0:
             raise RuntimeError(f"błędne fps: {fps}")
-        # Klatka i ma czas i / fps; bierzemy te z czasem < window_s.
-        wanted = math.ceil(window_s * fps - 1e-6)
-        # Do okna wchodzi zwykle ~2x więcej klatek, niż zostaje; zmniejszamy je od
-        # razu, żeby nie trzymać w pamięci pełnej rozdzielczości.
+        # Klatka i ma czas i / fps; przy oknie bierzemy te z czasem < window_s.
+        wanted = math.inf if window_s is None else math.ceil(window_s * fps - 1e-6)
+        # Przeczytanych klatek jest zwykle kilka razy więcej, niż zostaje (klipy
+        # SkatingVerse mają do ok. 4,5 s); zmniejszamy je od razu, żeby nie trzymać
+        # w pamięci pełnej rozdzielczości.
         frames = []
         while len(frames) < wanted:
             ok, frame = capture.read()
@@ -140,7 +145,8 @@ def process_row(data_dir, output_dir, row, args):
 
 
 def index_row(output_dir, row, fps, window_frames, args):
-    expected = math.ceil(args.window * fps - 1e-6)
+    # short_clip ma sens tylko przy oknie: klip krótszy niż --window.
+    short = args.window is not None and window_frames < math.ceil(args.window * fps - 1e-6)
     return {
         "path": output_path(output_dir, row).relative_to(output_dir).as_posix(),
         "video": row["path"],
@@ -149,7 +155,7 @@ def index_row(output_dir, row, fps, window_frames, args):
         "split": row["split"],
         "fps": round(fps, 4),
         "window_frames": window_frames,
-        "short_clip": int(window_frames < expected),
+        "short_clip": int(short),
     }
 
 
@@ -176,7 +182,7 @@ def run_frames(args):
     splits_path = args.splits_dir / "splits.csv"
     if not splits_path.exists():
         raise SystemExit(f"Brak {splits_path}. Najpierw uruchom audit_and_split.py split.")
-    if args.frames < 1 or args.size < 1 or args.window <= 0:
+    if args.frames < 1 or args.size < 1 or (args.window is not None and args.window <= 0):
         raise SystemExit("--frames, --size i --window muszą być dodatnie.")
 
     output_dir = args.output_dir
@@ -230,13 +236,15 @@ def print_summary(results, errors, args):
     short = [row for row in results if int(row["short_clip"])]
     repeated = sum(int(row["window_frames"]) < args.frames for row in results)
     window_frames = np.array([int(row["window_frames"]) for row in results])
+    scope = "w klipie" if args.window is None else f"w oknie {args.window:g} s"
     if window_frames.size:
         print(
-            f"\nKlatek w oknie {args.window:g} s: min {window_frames.min()}, "
+            f"\nKlatek {scope}: min {window_frames.min()}, "
             f"mediana {np.median(window_frames):g}, max {window_frames.max()}"
         )
-    print(f"Klipy krótsze niż okno: {len(short)}")
-    print(f"Klipy z powtórzonymi klatkami (mniej niż {args.frames} w oknie): {repeated}")
+    if args.window is not None:
+        print(f"Klipy krótsze niż okno: {len(short)}")
+    print(f"Klipy z powtórzonymi klatkami (mniej niż {args.frames} {scope}): {repeated}")
     if errors:
         print(f"Błędy ({len(errors)}), np.:")
         for path, message in errors[:10]:
@@ -290,7 +298,10 @@ def parse_args():
         "--splits-dir", type=Path, default=Path(os.environ.get("SKATING_OUTPUT_DIR", "outputs")),
         help="folder z splits.csv (domyślnie SKATING_OUTPUT_DIR albo outputs)",
     )
-    frames.add_argument("--window", type=float, default=2.0, help="długość początku klipu w s")
+    frames.add_argument(
+        "--window", type=float, default=None,
+        help="tylko początek klipu o tej długości w s (domyślnie cały klip)",
+    )
     frames.add_argument("--frames", type=int, default=32, help="liczba klatek na klip")
     frames.add_argument("--size", type=int, default=224, help="bok klatki w pikselach")
     frames.add_argument(
