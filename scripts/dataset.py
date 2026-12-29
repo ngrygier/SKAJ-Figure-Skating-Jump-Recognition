@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from audit_and_split import CLASSES, read_csv
 from preprocess import normalize_clip
@@ -65,3 +65,36 @@ class ClipDataset(Dataset):
 
     def class_counts(self):
         return np.bincount(self.labels, minlength=len(CLASSES))
+
+
+class BalancedClassSampler(Sampler):
+    """Undersampling: w każdej epoce każda klasa daje tyle klipów, ile ma najmniej liczna.
+
+    Klipy liczniejszych klas są losowane bez powtórzeń, w każdej epoce inny podzbiór,
+    więc z czasem model widzi wszystkie klipy. Żaden klip nie jest powtarzany.
+
+    Losowanie zależy od seed i numeru epoki (set_epoch), więc po --resume
+    kolejne epoki dostają te same próbki co w nieprzerwanym treningu.
+    Stosować tylko do train; val i test zostają w naturalnych proporcjach.
+    """
+
+    def __init__(self, labels, seed=0):
+        labels = np.asarray(labels)
+        counts = np.bincount(labels, minlength=len(CLASSES))
+        if (counts == 0).any():
+            empty = [CLASSES[i] for i in np.flatnonzero(counts == 0)]
+            raise SystemExit(f"Brak klipów klas {empty} w zbiorze; nie da się wyrównać klas.")
+        self.by_class = [np.flatnonzero(labels == label) for label in range(len(CLASSES))]
+        self.per_class = int(counts.min())
+        self.seed, self.epoch = seed, 0
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        return self.per_class * len(self.by_class)
+
+    def __iter__(self):
+        rng = np.random.default_rng((self.seed, self.epoch))
+        chosen = [rng.choice(indices, self.per_class, replace=False) for indices in self.by_class]
+        return iter(rng.permutation(np.concatenate(chosen)).tolist())
