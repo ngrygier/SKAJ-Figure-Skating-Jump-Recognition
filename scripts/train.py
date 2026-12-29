@@ -1,7 +1,8 @@
-"""Trening modelu baseline (Baseline3DCNN) i ocena na wybranym zbiorze.
+"""Trening modelu 3D CNN (domyślnie Deeper3DCNN) i ocena na wybranym zbiorze.
 
 Użycie:
-    python scripts/train.py train [--frames 16 --size 112] [--resume] [--time-limit-h 11]
+    python scripts/train.py train [--model Deeper3DCNN] [--balance undersample]
+                                  [--frames 16 --size 112] [--resume] [--time-limit-h 11]
     python scripts/train.py evaluate --split val
     python scripts/train.py evaluate --split test   # raz, na koniec, po wyborze ustawień
 
@@ -14,6 +15,13 @@ i macro-F1 na val. Zapisuje w folderze przebiegu (--runs-dir/--run-name):
     best.pt       model z najlepszym macro-F1 na val
 Macro-F1 wybiera najlepszą epokę, bo klasy są niezrównoważone (toe_loop ma ok.
 2,6 razy więcej klipów niż salchow) i samo accuracy premiuje częste klasy.
+
+Wyrównanie klas (--balance): undersample (domyślnie) daje w każdej epoce tyle klipów
+z każdej klasy, ile ma najmniej liczna (liczniejsze klasy losują inny podzbiór
+w każdej epoce, bez powtórzeń); none zostawia proporcje z danych.
+Dotyczy tylko train, val i test oceniamy na naturalnym rozkładzie klas.
+Early stopping: trening kończy się, gdy val macro-F1 nie poprawi się przez
+--patience kolejnych epok (domyślnie 8, przy maksymalnie --epochs 50).
 
 evaluate: wczytuje best.pt i zapisuje metrics_<split>.json (metryki, raport
 dla klas, macierz pomyłek) oraz confusion_<split>.png.
@@ -45,8 +53,8 @@ from sklearn.metrics import (
 from torch.utils.data import DataLoader
 
 from audit_and_split import CLASSES
-from dataset import ClipDataset, load_stats
-from models import Baseline3DCNN
+from dataset import BalancedClassSampler, ClipDataset, load_stats
+from models import MODELS
 
 HISTORY_FIELDS = [
     "epoch", "lr", "train_loss", "train_acc", "val_loss", "val_acc", "val_balanced_acc",
@@ -54,9 +62,11 @@ HISTORY_FIELDS = [
 ]
 # Ustawienia, które muszą się zgadzać przy --resume (reszta, np. epochs, może się zmienić).
 RESUME_KEYS = [
-    "preprocessed_dir", "frames", "size", "batch_size", "lr", "weight_decay", "dropout",
-    "class_weights", "seed", "amp", "preprocessing",
+    "model", "balance", "preprocessed_dir", "frames", "size", "batch_size", "lr",
+    "weight_decay", "dropout", "class_weights", "seed", "amp", "preprocessing",
 ]
+# Przebiegi sprzed dodania --model i --balance nie mają tych kluczy w config.json.
+LEGACY_CONFIG = {"model": "Baseline3DCNN", "balance": "none"}
 TRAIN_COLOR, VAL_COLOR = "#257de0", "#f47230"
 
 
@@ -74,9 +84,10 @@ def get_device():
     return torch.device("cpu")
 
 
-def make_loader(dataset, batch_size, shuffle, workers, device, seed=0):
+def make_loader(dataset, batch_size, shuffle, workers, device, seed=0, sampler=None):
+    """sampler (np. BalancedClassSampler) sam ustala kolejność, wtedy shuffle musi być False."""
     return DataLoader(
-        dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
+        dataset, batch_size=batch_size, shuffle=shuffle, sampler=sampler, num_workers=workers,
         pin_memory=device.type == "cuda", persistent_workers=workers > 0,
         generator=torch.Generator().manual_seed(seed) if shuffle else None,
     )
@@ -195,7 +206,7 @@ def read_preprocess_config(preprocessed_dir):
 
 def build_config(args):
     return {
-        "model": "Baseline3DCNN",
+        "model": args.model, "balance": args.balance,
         "preprocessed_dir": str(args.preprocessed_dir),
         "preprocessing": read_preprocess_config(args.preprocessed_dir),
         "frames": args.frames, "size": args.size, "epochs": args.epochs,
@@ -215,8 +226,9 @@ def run_train(args):
         if not last_path.exists():
             raise SystemExit(f"Brak {last_path}, nie ma czego wznawiać.")
         saved = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-        changed = {key: (saved.get(key), config[key]) for key in RESUME_KEYS
-                   if saved.get(key) != config[key]}
+        saved_value = lambda key: saved.get(key, LEGACY_CONFIG.get(key))
+        changed = {key: (saved_value(key), config[key]) for key in RESUME_KEYS
+                   if saved_value(key) != config[key]}
         if changed:
             raise SystemExit(f"Inne ustawienia niż w zapisanym przebiegu (zapisane, obecne): {changed}")
     # Sam config.json bez checkpointów zostaje po próbie przerwanej przed końcem
@@ -233,16 +245,24 @@ def run_train(args):
     mean, std = load_stats(args.preprocessed_dir)
     train_set = ClipDataset(args.preprocessed_dir, "train", mean, std, args.frames, args.size)
     val_set = ClipDataset(args.preprocessed_dir, "val", mean, std, args.frames, args.size)
-    train_loader = make_loader(train_set, args.batch_size, True, args.workers, device, args.seed)
+    sampler = None
+    if args.balance != "none":
+        sampler = BalancedClassSampler(train_set.labels, args.seed)
+    train_loader = make_loader(train_set, args.batch_size, sampler is None, args.workers, device,
+                               args.seed, sampler)
     val_loader = make_loader(val_set, args.batch_size, False, args.workers, device)
 
     sample, _ = train_set[0]
     print(f"Urządzenie: {device}, AMP: {amp}")
     print(f"Klipy train: {len(train_set)}, val: {len(val_set)}")
+    print("Klipy train w klasach:", dict(zip(CLASSES, train_set.class_counts().tolist())))
+    if sampler is not None:
+        print(f"Wyrównanie klas ({args.balance}): {sampler.per_class} klipów z każdej klasy, "
+              f"{len(sampler)} na epokę")
     print(f"Batch (tensor 5D N, C, T, H, W): {(args.batch_size, *sample.shape)}")
 
-    model = Baseline3DCNN(len(CLASSES), dropout=args.dropout).to(device)
-    print(f"Parametry modelu: {sum(p.numel() for p in model.parameters()):,}")
+    model = MODELS[args.model](len(CLASSES), dropout=args.dropout).to(device)
+    print(f"Model {args.model}, parametry: {sum(p.numel() for p in model.parameters()):,}")
     weights = None
     if args.class_weights:
         # Waga odwrotnie proporcjonalna do liczby klipów klasy w train, średnio 1.
@@ -278,6 +298,8 @@ def run_train(args):
                       "Dalszy trening: ta sama komenda z --resume.")
                 break
         started = time.time()
+        if sampler is not None:
+            sampler.set_epoch(epoch)
         train_loss, train_acc = train_epoch(model, train_loader, criterion, optimizer, scaler,
                                             device, amp)
         val_loss, targets, predictions, _ = predict(model, val_loader, criterion, device, amp)
@@ -333,7 +355,8 @@ def run_evaluate(args):
     dataset = ClipDataset(data_dir, args.split, mean, std,
                           config["frames"], config["size"])
     loader = make_loader(dataset, config["batch_size"], False, args.workers, device)
-    model = Baseline3DCNN(len(CLASSES), dropout=config["dropout"]).to(device)
+    model_name = config.get("model", LEGACY_CONFIG["model"])
+    model = MODELS[model_name](len(CLASSES), dropout=config["dropout"]).to(device)
     model.load_state_dict(state["model"])
 
     loss, targets, predictions, _ = predict(model, loader, nn.CrossEntropyLoss(), device, amp)
@@ -362,11 +385,11 @@ def parse_args():
     common.add_argument("--runs-dir", type=Path,
                         default=Path(os.environ.get("SKATING_RUNS_DIR", "runs")),
                         help="folder na przebiegi (domyślnie SKATING_RUNS_DIR albo runs)")
-    common.add_argument("--run-name", default="baseline3dcnn", help="nazwa podfolderu przebiegu")
+    common.add_argument("--run-name", default="deeper3dcnn", help="nazwa podfolderu przebiegu")
     common.add_argument("--workers", type=int, default=2, help="procesy wczytujące dane")
     common.add_argument("--overwrite", action="store_true", help="zastąp istniejące wyniki")
 
-    parser = argparse.ArgumentParser(description="Trening i ocena modelu baseline")
+    parser = argparse.ArgumentParser(description="Trening i ocena modelu 3D CNN")
     commands = parser.add_subparsers(dest="command", required=True)
 
     train = commands.add_parser("train", parents=[common], help="trenuj model")
@@ -375,7 +398,11 @@ def parse_args():
                        help="folder z index.csv i stats.json (domyślnie SKATING_PREPROCESSED_DIR)")
     train.add_argument("--frames", type=int, help="liczba klatek (domyślnie jak w preprocessingu)")
     train.add_argument("--size", type=int, help="bok klatki (domyślnie jak w preprocessingu)")
-    train.add_argument("--epochs", type=int, default=30)
+    train.add_argument("--model", choices=sorted(MODELS), default="Deeper3DCNN")
+    train.add_argument("--balance", choices=("undersample", "none"), default="undersample",
+                       help="wyrównanie liczby klipów klas w każdej epoce treningu")
+    train.add_argument("--epochs", type=int, default=50,
+                       help="maksymalna liczba epok (early stopping może skończyć wcześniej)")
     train.add_argument("--batch-size", type=int, default=8)
     train.add_argument("--lr", type=float, default=1e-3)
     train.add_argument("--weight-decay", type=float, default=1e-4)
@@ -407,6 +434,9 @@ def parse_args():
             parser.error("--frames i --size muszą być dodatnie.")
         if args.time_limit_h is not None and args.time_limit_h <= 0:
             parser.error("--time-limit-h musi być dodatnie.")
+        if args.class_weights and args.balance != "none":
+            # Oba sposoby kompensują tę samą nierównowagę; razem faworyzowałyby rzadkie klasy.
+            parser.error("--class-weights łącz tylko z --balance none.")
     return args
 
 
